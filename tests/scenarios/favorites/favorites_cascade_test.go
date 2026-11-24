@@ -1,18 +1,13 @@
 package favorites
 
 import (
-	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/gjson"
 
 	advertisementManager "api-tests-template/internal/managers/advertisement"
-	"api-tests-template/internal/managers/auth"
 	favoritesManager "api-tests-template/internal/managers/favorites"
 	base "api-tests-template/tests"
 )
@@ -20,62 +15,35 @@ import (
 func TestFavoriteDisappearsAfterAdvertisementDeletion(t *testing.T) {
 	base.SetupSuite()
 
-	if os.Getenv("TEST_LOGIN_2") == "" ||
-		os.Getenv("TEST_PASSWORD_2") == "" {
-		t.Skip("Для этого теста нужен второй аккаунт: TEST_LOGIN_2 и TEST_PASSWORD_2")
-	}
+	ownerToken, ownerID := login(t)
+	buyerToken, buyerID := loginSecond(t)
 
-	owner := auth.Login(
-		t,
-		os.Getenv("TEST_LOGIN"),
-		os.Getenv("TEST_PASSWORD"),
-	)
-
-	buyer := auth.Login(
-		t,
-		os.Getenv("TEST_LOGIN_2"),
-		os.Getenv("TEST_PASSWORD_2"),
-	)
-
-	require.NotEqual(t, owner.User.Id, buyer.User.Id)
-
-	photoPath := filepath.Join("..", "..", "testdata", "думайте.jpg")
-	_, err := os.Stat(photoPath)
-	require.NoError(t, err)
-
-	title := fmt.Sprintf("QA Favorite Cascade %d", time.Now().UnixNano())
+	require.NotEqual(t, ownerID, buyerID, "Для каскадного теста нужны два разных пользователя")
 
 	t.Log("Шаг 1: первый пользователь создаёт объявление")
 
-	createBody := advertisementManager.CreateAdvertisement(
+	adID := createTestAdvertisementRaw(
 		t,
-		owner.Token,
-		title,
+		ownerToken,
+		"QA Favorite Cascade",
 		"Проверка удаления объявления из избранного",
-		1000,
-		1,
-		photoPath,
-		http.StatusCreated,
 	)
-
-	adID := gjson.Get(createBody, "id").String()
-	require.NotEmpty(t, adID)
 
 	deleted := false
 
 	t.Cleanup(func() {
 		if !deleted {
 			advertisementManager.DeleteAdvertisement(
-				t, owner.Token, adID, http.StatusNoContent,
+				t, ownerToken, adID, http.StatusNoContent,
 			)
 		}
 	})
 
 	t.Log("Шаг 2: второй пользователь добавляет объявление в избранное")
 
-	_, _ = addWithCleanup(t, buyer.Token, adID)
+	_, _ = addWithCleanup(t, buyerToken, adID)
 
-	status, listBody := favoritesManager.ListFavorites(t, buyer.Token)
+	status, listBody := favoritesManager.ListFavorites(t, buyerToken)
 	require.Equalf(t, http.StatusOK, status, "%s", listBody)
 	require.True(t, containsFavorite(listBody, adID))
 
@@ -83,7 +51,7 @@ func TestFavoriteDisappearsAfterAdvertisementDeletion(t *testing.T) {
 
 	advertisementManager.DeleteAdvertisement(
 		t,
-		owner.Token,
+		ownerToken,
 		adID,
 		http.StatusNoContent,
 	)
@@ -94,7 +62,7 @@ func TestFavoriteDisappearsAfterAdvertisementDeletion(t *testing.T) {
 	// Несколько попыток на случай небольшой задержки обновления.
 	var lastBody string
 	for attempt := 0; attempt < 5; attempt++ {
-		status, lastBody = favoritesManager.ListFavorites(t, buyer.Token)
+		status, lastBody = favoritesManager.ListFavorites(t, buyerToken)
 		require.Equalf(t, http.StatusOK, status, "%s", lastBody)
 
 		if !containsFavorite(lastBody, adID) {

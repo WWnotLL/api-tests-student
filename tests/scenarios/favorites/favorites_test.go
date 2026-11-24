@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"github.com/tidwall/gjson"
 
 	advertisementManager "api-tests-template/internal/managers/advertisement"
-	advertisementsManager "api-tests-template/internal/managers/advertisements"
 	"api-tests-template/internal/managers/auth"
 	favoritesManager "api-tests-template/internal/managers/favorites"
 	base "api-tests-template/tests"
@@ -30,6 +28,92 @@ func login(t *testing.T) (string, string) {
 	return data.Token, data.User.Id
 }
 
+// авторизует второго тестового пользователя.
+func loginSecond(t *testing.T) (string, string) {
+	t.Helper()
+
+	require.NotEmpty(t, os.Getenv("TEST_LOGIN_2"), "Не задан TEST_LOGIN_2")
+	require.NotEmpty(t, os.Getenv("TEST_PASSWORD_2"), "Не задан TEST_PASSWORD_2")
+
+	data := auth.Login(
+		t,
+		os.Getenv("TEST_LOGIN_2"),
+		os.Getenv("TEST_PASSWORD_2"),
+	)
+
+	return data.Token, data.User.Id
+}
+
+const (
+	testAdPrice         = 1000
+	testAdQuantity      = 1
+	testPhotoPath       = "../../testdata/думайте.jpg"
+	favoriteTitlePrefix = "QA Favorite Test"
+	ownTitlePrefix      = "QA Own Ad"
+)
+
+// создаёт объявление и возвращает его ID.
+func createTestAdvertisementRaw(t *testing.T, token, titlePrefix, description string) string {
+	t.Helper()
+
+	_, err := os.Stat(testPhotoPath)
+	require.NoError(t, err, "Не найдена фотография: %s", testPhotoPath)
+
+	title := fmt.Sprintf("%s %d", titlePrefix, time.Now().UnixNano())
+
+	body := advertisementManager.CreateAdvertisement(
+		t,
+		token,
+		title,
+		description,
+		testAdPrice,
+		testAdQuantity,
+		testPhotoPath,
+		http.StatusCreated,
+	)
+
+	adID := gjson.Get(body, "id").String()
+	require.NotEmpty(t, adID, "Сервер не вернул ID объявления")
+
+	return adID
+}
+
+// createTestAdvertisement создаёт объявление с автоматической очисткой.
+func createTestAdvertisement(t *testing.T, token, titlePrefix, description string) string {
+	t.Helper()
+
+	adID := createTestAdvertisementRaw(t, token, titlePrefix, description)
+
+	t.Cleanup(func() {
+		advertisementManager.DeleteAdvertisement(
+			t, token, adID, http.StatusNoContent,
+		)
+	})
+
+	return adID
+}
+
+// создание объявления 1 аккаунтом для проверки избранного 2.
+
+func createForeignAdvertisement(t *testing.T) (string, string) {
+	t.Helper()
+
+	ownerToken, ownerID := login(t)
+	buyerToken, buyerID := loginSecond(t)
+
+	require.NotEqual(t, ownerID, buyerID,
+		"Для теста нужны два разных пользователя")
+
+	adID := createTestAdvertisement(
+		t,
+		ownerToken,
+		favoriteTitlePrefix,
+		"Тестовое объявление для проверки избранного",
+	)
+
+	return buyerToken, adID
+}
+
 // Проверяем наличие конкретного объявления в избранном.
 func containsFavorite(body, adID string) bool {
 	for _, item := range gjson.Get(body, "items").Array() {
@@ -38,39 +122,6 @@ func containsFavorite(body, adID string) bool {
 		}
 	}
 	return false
-}
-
-// Находим чужое объявление, которого ещё нет в избранном.
-func selectForeignAdvertisement(t *testing.T, token, userID string) string {
-	t.Helper()
-
-	status, favoritesBody := favoritesManager.ListFavorites(t, token)
-	require.Equalf(t, http.StatusOK, status, "%s", favoritesBody)
-
-	if gjson.Get(favoritesBody, "total").Int() >= 50 {
-		t.Skip("Избранное заполнено: достигнут лимит 50 объявлений")
-	}
-
-	existing := make(map[string]bool)
-
-	for _, item := range gjson.Get(favoritesBody, "items").Array() {
-		existing[item.Get("advertisement.id").String()] = true
-	}
-
-	catalogBody := advertisementsManager.ListAdvertisements(t)
-
-	for _, ad := range gjson.Get(catalogBody, "items").Array() {
-		id := ad.Get("id").String()
-		ownerID := ad.Get("user_id").String()
-
-		if id != "" && ownerID != "" &&
-			ownerID != userID && !existing[id] {
-			return id
-		}
-	}
-
-	t.Skip("В первой странице каталога нет подходящего чужого объявления")
-	return ""
 }
 
 // Добавляем объявление и заранее регистрируем очистку.
@@ -136,9 +187,7 @@ func missingAdvertisementID(t *testing.T) string {
 // Позитивный сценарий: добавить → увидеть → удалить → не увидеть.
 func TestFavoritesFullCycle(t *testing.T) {
 	base.SetupSuite()
-	token, userID := login(t)
-
-	adID := selectForeignAdvertisement(t, token, userID)
+	token, adID := createForeignAdvertisement(t)
 
 	t.Log("Шаг 1: добавление объявления в избранное")
 	body, markRemoved := addWithCleanup(t, token, adID)
@@ -166,8 +215,7 @@ func TestFavoritesFullCycle(t *testing.T) {
 // Повторное добавление должно возвращать конфликт.
 func TestFavoritesDuplicate(t *testing.T) {
 	base.SetupSuite()
-	token, userID := login(t)
-	adID := selectForeignAdvertisement(t, token, userID)
+	token, adID := createForeignAdvertisement(t)
 
 	_, _ = addWithCleanup(t, token, adID)
 
@@ -178,35 +226,17 @@ func TestFavoritesDuplicate(t *testing.T) {
 }
 
 // Собственное объявление нельзя добавлять в избранное.
+
 func TestFavoritesCannotAddOwnAdvertisement(t *testing.T) {
 	base.SetupSuite()
 	token, _ := login(t)
 
-	photoPath := filepath.Join("..", "..", "testdata", "думайте.jpg")
-	_, err := os.Stat(photoPath)
-	require.NoError(t, err)
-
-	title := fmt.Sprintf("QA Own Ad %d", time.Now().UnixNano())
-
-	createBody := advertisementManager.CreateAdvertisement(
+	adID := createTestAdvertisement(
 		t,
 		token,
-		title,
+		ownTitlePrefix,
 		"Проверка запрета на добавление собственного объявления",
-		1000,
-		1,
-		photoPath,
-		http.StatusCreated,
 	)
-
-	adID := gjson.Get(createBody, "id").String()
-	require.NotEmpty(t, adID)
-
-	t.Cleanup(func() {
-		advertisementManager.DeleteAdvertisement(
-			t, token, adID, http.StatusNoContent,
-		)
-	})
 
 	status, body := favoritesManager.AddFavorite(t, token, adID)
 
@@ -223,11 +253,15 @@ func TestFavoritesNonexistentAdvertisement(t *testing.T) {
 	t.Run("add", func(t *testing.T) {
 		status, body := favoritesManager.AddFavorite(t, token, adID)
 		require.Equalf(t, http.StatusNotFound, status, "%s", body)
+		require.Equal(t, "not_found", gjson.Get(body, "error").String(), "Неверный тип ошибки при добавлении")
+		require.Equal(t, "Advertisement not found", gjson.Get(body, "message").String(), "Неверное сообщение при добавлении")
 	})
 
 	t.Run("delete", func(t *testing.T) {
 		status, body := favoritesManager.DeleteFavorite(t, token, adID)
 		require.Equalf(t, http.StatusNotFound, status, "%s", body)
+		require.Equal(t, "not_found", gjson.Get(body, "error").String(), "Неверный тип ошибки при удалении")
+		require.Equal(t, "Favorite entry not found", gjson.Get(body, "message").String(), "Неверное сообщение при удалении")
 	})
 }
 
